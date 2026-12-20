@@ -24,19 +24,19 @@ with st.sidebar:
     st.header("取得設定")
     base_url = st.text_input("日別ページURL", value="http://tomo-kaz.com/calendar/schedule.cgi")
     fixed_params = st.text_input("固定パラメータ", value="form=2")
-    
-    # 検索モードの選択（AND / OR）
+
+    # 検索モードの選択（AND / OR / 完全一致）
     search_mode = st.selectbox(
         "複数ワードの検索方法（スペース区切り）",
         ["AND検索（すべて含む）", "OR検索（いずれかを含む）", "完全一致（スペース含む文字列）"],
-        index=0
+        index=0,
     )
 
     encoding_choice = st.selectbox(
         "文字コード",
         ["自動判定", "cp932", "shift_jis", "euc_jp", "utf-8", "iso-2022-jp"],
         index=0,
-        help="検索結果が文字化けする場合は cp932 または shift_jis を試してください。"
+        help="検索結果が文字化けする場合は cp932 または shift_jis を試してください。",
     )
     timeout = st.number_input("タイムアウト（秒）", min_value=3, max_value=60, value=20)
     delay = st.number_input("ページ間の待ち時間（秒）", min_value=0.5, max_value=10.0, value=1.0, step=0.5)
@@ -47,26 +47,27 @@ with c1:
     start_date = st.date_input("開始日", value=date.today())
 with c2:
     end_date = st.date_input("終了日", value=date.today())
-    
+
 query = st.text_input(
-    "検索する文字列", 
-    value="", 
-    placeholder="イベント名、曲名の一部など"
+    "検索する文字列",
+    value="",
+    placeholder="イベント名、曲名の一部など",
 )
 
 with st.expander("🔍 検索のコツ・入力例を見る"):
     st.markdown("""
     サイドバーで選択した「検索方法」に合わせて、以下のように文字を入力してください。
-    * **AND検索（すべて含む）**：単語をスペースで区切って入力します。
-      * *入力例:* `フュージョン セッション` （「フュージョン」と「セッション」の両方を含むページがヒット）
-    * **OR検索（いずれかを含む）**：単語をスペースで区切って入力します。
-      * *入力例:* `Jazz Rock` （「Jazz」または「Rock」のどちらかを含むページがヒット）
-    * **完全一致（スペース含む文字列・フレーズ）**：サイドバーで「完全一致」を選び、スペースを含めた一続きの言葉を入力します。
-      * *入力例:* `So What` や `Atsushi BD` （スペースを挟んだままの並びで検索）
+- **AND検索（すべて含む）**：単語をスペースで区切って入力します。
+  - *入力例:* `フュージョン セッション` （「フュージョン」と「セッション」の両方を含むページがヒット）
+- **OR検索（いずれかを含む）**：単語をスペースで区切って入力します。
+  - *入力例:* `Jazz Rock` （「Jazz」または「Rock」のどちらかを含むページがヒット）
+- **完全一致（スペース含む文字列・フレーズ）**：サイドバーで「完全一致」を選び、スペースを含めた一続きの言葉を入力します。
+  - *入力例:* `So What` や `Atsushi BD` （スペースを挟んだままの並びで検索）
     """)
-    
+
 case_sensitive = st.checkbox("英字の大文字・小文字を区別する", value=False)
 show_page_text = st.checkbox("検索結果にページ本文も表示する", value=False)
+
 
 def make_url(base, fixed, d):
     params = {}
@@ -81,6 +82,7 @@ def make_url(base, fixed, d):
             params[piece] = ""
     params.update({"year": str(d.year), "mon": str(d.month), "day": str(d.day)})
     return base + ("&" if "?" in base else "?") + urlencode(params)
+
 
 def decode_html(response, forced):
     if forced != "自動判定":
@@ -117,6 +119,57 @@ def decode_html(response, forced):
         return decoded, enc
     return raw.decode("cp932", errors="replace"), "cp932 (置換あり)"
 
+
+def extract_mixi_url(soup):
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        if "mixi.at/" in href or "mixi.jp/view_event.pl" in href:
+            return href
+    return None
+
+
+def extract_mixi_detail(html_or_text: str) -> str:
+    soup = BeautifulSoup(html_or_text, "html.parser")
+    for sel in [
+        "div.eventDetail",
+        "div#event_detail",
+        "div.viewEventBody",
+        "div.contentsBody",
+    ]:
+        el = soup.select_one(sel)
+        if el:
+            txt = "\n".join(s.strip() for s in el.get_text("\n").splitlines() if s.strip())
+            if txt:
+                return txt
+
+    text = "\n".join(s.strip() for s in soup.get_text("\n").splitlines() if s.strip())
+    m = re.search(
+        r"(?:^|\n)詳細\s*\n(.*?)(?=\nコメント(?:\(|（)|\n参加表明|\Z)",
+        text,
+        flags=re.S,
+    )
+    return m.group(1).strip() if m else text
+
+
+def match_tokens(target_text, raw_q, token_list, mode, case_sens):
+    haystack = target_text if case_sens else target_text.casefold()
+    if mode == "完全一致（スペース含む文字列）" or len(token_list) <= 1:
+        pos = haystack.find(raw_q)
+        if pos >= 0:
+            return True, pos, len(raw_q)
+        return False, -1, len(query.strip())
+    if mode == "AND検索（すべて含む）":
+        if all(token in haystack for token in token_list):
+            return True, haystack.find(token_list[0]), len(token_list[0])
+        return False, -1, len(query.strip())
+    if mode == "OR検索（いずれかを含む）":
+        matched_tokens = [t for t in token_list if t in haystack]
+        if matched_tokens:
+            return True, haystack.find(matched_tokens[0]), len(matched_tokens[0])
+        return False, -1, len(query.strip())
+    return False, -1, len(query.strip())
+
+
 def fetch(url, timeout_seconds, forced_encoding):
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130 Safari/537.36"
@@ -126,10 +179,12 @@ def fetch(url, timeout_seconds, forced_encoding):
     html, enc = decode_html(response, forced_encoding)
     soup = BeautifulSoup(html, "html.parser")
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
+    mixi_url = extract_mixi_url(soup)
     for tag in soup(["script", "style", "noscript"]):
         tag.decompose()
     text = "\n".join(s.strip() for s in soup.get_text("\n").splitlines() if s.strip())
-    return text, title, enc, response.status_code
+    return text, title, enc, response.status_code, mixi_url
+
 
 if st.button("検索開始", type="primary", use_container_width=True):
     if start_date > end_date:
@@ -145,46 +200,55 @@ if st.button("検索開始", type="primary", use_container_width=True):
         results, errors = [], []
         progress = st.progress(0, text="検索準備中…")
         current = st.empty()
-        
+
         # 検索ワードの分解・準備（全角・半角スペースで分割）
         raw_query = query if case_sensitive else query.casefold()
-        # スペースで分割（空文字を除外）
-        tokens = [t for t in re.split(r'[\s ]+', raw_query) if t]
+        tokens = [t for t in re.split(r"[\s ]+", raw_query) if t]
 
         for i in range(days):
             d = start_date + timedelta(days=i)
             url = make_url(base_url.strip(), fixed_params.strip(), d)
             current.write(f"確認中：{d.isoformat()}（{i+1}/{days}日目） — 現在のヒット件数：{len(results)}件")
             try:
-                text, title, encoding, status = fetch(url, timeout, encoding_choice)
-                haystack = text if case_sensitive else text.casefold()
-                
-                # 検索判定ロジック
-                is_matched = False
-                match_pos = -1
-                match_length = len(query.strip())
+                text, title, encoding, status, mixi_url = fetch(url, timeout, encoding_choice)
+                source_label = "スケジュール"
+                detail_url = url
 
-                if search_mode == "完全一致（スペース含む文字列）" or len(tokens) <= 1:
-                    # そのままの部分一致（スペースを含む語句もそのまま探す）
-                    pos = haystack.find(raw_query)
-                    if pos >= 0:
-                        is_matched = True
-                        match_pos = pos
-                        match_length = len(raw_query)
-                elif search_mode == "AND検索（すべて含む）":
-                    # すべての単語が含まれているかチェック
-                    if all(token in haystack for token in tokens):
-                        is_matched = True
-                        # 最初に見つかったトークンの位置をスニペットの基準にする
-                        match_pos = haystack.find(tokens[0])
-                        match_length = len(tokens[0])
-                elif search_mode == "OR検索（いずれかを含む）":
-                    # いずれかの単語が含まれているかチェック
-                    matched_tokens = [t for t in tokens if t in haystack]
-                    if matched_tokens:
-                        is_matched = True
-                        match_pos = haystack.find(matched_tokens[0])
-                        match_length = len(matched_tokens[0])
+                is_matched, match_pos, match_length = match_tokens(
+                    text, raw_query, tokens, search_mode, case_sensitive
+                )
+
+                if not is_matched and mixi_url:
+                    try:
+                        m_res = requests.get(
+                            mixi_url,
+                            headers={
+                                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130 Safari/537.36"
+                            },
+                            timeout=timeout,
+                        )
+                        m_res.raise_for_status()
+                        m_html, m_enc = decode_html(
+                            m_res, "euc_jp" if encoding_choice == "自動判定" else encoding_choice
+                        )
+                        m_detail = extract_mixi_detail(m_html)
+                        m_matched, m_pos, m_len = match_tokens(
+                            m_detail, raw_query, tokens, search_mode, case_sensitive
+                        )
+                        if m_matched:
+                            is_matched = True
+                            match_pos = m_pos
+                            match_length = m_len
+                            text = m_detail
+                            encoding = m_enc
+                            source_label = "mixi詳細"
+                            detail_url = m_res.url or mixi_url
+                    except Exception as e:
+                        errors.append({
+                            "日付": d.isoformat(),
+                            "URL": mixi_url,
+                            "エラー": f"mixi取得失敗: {type(e).__name__}: {e}",
+                        })
 
                 if is_matched:
                     left = max(0, match_pos - 120)
@@ -196,9 +260,10 @@ if st.button("検索開始", type="primary", use_container_width=True):
                         snippet += "…"
                     results.append({
                         "日付": d.isoformat(),
+                        "検索元": source_label,
                         "ページタイトル": title,
                         "該当箇所": snippet,
-                        "詳細ページ": url,
+                        "詳細ページ": detail_url,
                         "文字コード": encoding,
                         "本文": text,
                     })
@@ -207,7 +272,7 @@ if st.button("検索開始", type="primary", use_container_width=True):
                 errors.append({"日付": d.isoformat(), "URL": url, "エラー": f"HTTP {code}: {e}"})
             except Exception as e:
                 errors.append({"日付": d.isoformat(), "URL": url, "エラー": f"{type(e).__name__}: {e}"})
-            progress.progress((i+1)/days, text=f"{i+1}/{days}日確認済み（ヒット：{len(results)}件）")
+            progress.progress((i + 1) / days, text=f"{i+1}/{days}日確認済み（ヒット：{len(results)}件）")
             if i < days - 1:
                 time.sleep(float(delay))
 
@@ -226,17 +291,24 @@ if "results_v2" in st.session_state:
     st.write(f"検索語：**{st.session_state['query_v2']}** ／ 対象期間：{st.session_state['range_v2']} ／ 該当ページ：{len(results)}件")
 
     if results:
-        df = pd.DataFrame([{k: r[k] for k in ["日付", "ページタイトル", "該当箇所", "詳細ページ"]} for r in results])
+        df = pd.DataFrame([
+            {k: r[k] for k in ["日付", "検索元", "ページタイトル", "該当箇所", "詳細ページ"]}
+            for r in results
+        ])
         st.dataframe(df, use_container_width=True, hide_index=True)
-        st.download_button("検索結果をCSVで保存", df.to_csv(index=False).encode("utf-8-sig"),
-                           "schedule_search_results.csv", "text/csv")
+        st.download_button(
+            "検索結果をCSVで保存",
+            df.to_csv(index=False).encode("utf-8-sig"),
+            "schedule_search_results.csv",
+            "text/csv",
+        )
         for r in results:
-            with st.expander(f"{r['日付']} — {r['ページタイトル'] or '詳細'}"):
+            with st.expander(f"{r['日付']} [{r['検索元']}] — {r['ページタイトル'] or '詳細'}"):
                 st.markdown(f"[詳細ページを開く]({r['詳細ページ']})")
                 st.write(r["該当箇所"])
                 st.caption(f"文字コード：{r['文字コード']}")
                 if st.session_state["show_text_v2"]:
-                    st.text_area("ページ本文", r["本文"], height=300, key=f"body_{r['日付']}")
+                    st.text_area("ページ本文", r["本文"], height=300, key=f"body_{r['日付']}_{r['検索元']}")
     else:
         st.warning("検索語に一致するページはありませんでした。")
 
@@ -245,8 +317,12 @@ if "results_v2" in st.session_state:
         st.warning("エラーになった日付は確認できていません。「該当なし」とは判定できません。")
         err_df = pd.DataFrame(errors)
         st.dataframe(err_df, use_container_width=True, hide_index=True)
-        st.download_button("エラー一覧をCSVで保存", err_df.to_csv(index=False).encode("utf-8-sig"),
-                           "schedule_search_errors.csv", "text/csv")
+        st.download_button(
+            "エラー一覧をCSVで保存",
+            err_df.to_csv(index=False).encode("utf-8-sig"),
+            "schedule_search_errors.csv",
+            "text/csv",
+        )
 
 # 月間スケジュール抽出（カスタマイズ済みの日別検索機能はそのまま維持）
 st.divider()
@@ -299,7 +375,6 @@ def fetch_month_rows(url, timeout_seconds, forced_encoding):
     soup = BeautifulSoup(decoded, "html.parser")
 
     def cell_lines(cell):
-        # Keep explicit line breaks because times and events may be arranged on matching lines.
         raw = re.sub(r"<br\s*/?>", "\n", cell.decode_contents(), flags=re.I)
         frag = BeautifulSoup(raw, "html.parser")
         return [html_lib.unescape(x).strip() for x in frag.get_text("\n").splitlines() if x.strip()]
@@ -329,7 +404,6 @@ if st.button("月間スケジュールを抽出", type="primary", use_container_
             with st.spinner(f"{int(monthly_year)}年{int(monthly_month)}月の表を取得中…"):
                 month_rows, month_encoding, month_status = fetch_month_rows(month_url, timeout, encoding_choice)
             output_lines = []
-            errors_in_rows = []
             holiday_dates = {
                 date(int(monthly_year), int(monthly_month), d)
                 for d in range(1, calendar.monthrange(int(monthly_year), int(monthly_month))[1] + 1)
@@ -340,12 +414,10 @@ if st.button("月間スケジュールを抽出", type="primary", use_container_
                     dt = date(int(monthly_year), int(monthly_month), day_num)
                 except ValueError:
                     continue
-                # Use the selected weekdays and optional Japanese public holidays.
                 if dt.weekday() not in selected_weekdays and not (include_holidays and dt in holiday_dates):
                     continue
                 if not schedule_lines:
                     continue
-                # Ignore memorial-day annotations, holiday labels and closure-only rows.
                 events = []
                 for line in schedule_lines:
                     line = re.sub(r"\s*/\s*開催頻度：.*$", "", line).strip()
@@ -362,15 +434,14 @@ if st.button("月間スケジュールを抽出", type="primary", use_container_
                     if m:
                         time_text = m.group().replace(" ", "")
                         break
-                # If several event entries exist, output each with the best available time.
                 for event in events:
-                        holiday_mark = "・祝" if jpholiday.is_holiday(dt) else ""
-                        output_lines.append(f"{day_num}（{['月','火','水','木','金','土','日'][dt.weekday()]}{holiday_mark}）{(' ' + time_text) if time_text else ''} {event}".strip())
+                    holiday_mark = "・祝" if jpholiday.is_holiday(dt) else ""
+                    output_lines.append(
+                        f"{day_num}（{['月','火','水','木','金','土','日'][dt.weekday()]}{holiday_mark}）{(' ' + time_text) if time_text else ''} {event}".strip()
+                    )
 
             result_text = "\n".join(output_lines)
             st.session_state["monthly_result_text"] = result_text
-            # Keep the displayed text area synchronized with each new extraction.
-            # A keyed Streamlit widget otherwise retains its previous value on reruns.
             st.session_state["monthly_result_display"] = result_text
             st.session_state["monthly_result_label"] = f"{int(monthly_year)}年{int(monthly_month)}月"
             st.session_state["monthly_result_url"] = month_url
@@ -383,7 +454,12 @@ if "monthly_result_text" in st.session_state:
     st.subheader(f"抽出結果：{st.session_state['monthly_result_label']}")
     st.caption(f"対象ページ：{st.session_state['monthly_result_url']} ／ 文字コード：{st.session_state['monthly_encoding']}")
     if st.session_state["monthly_result_text"]:
-        st.text_area("プレーンテキスト（コピーできます）", st.session_state["monthly_result_text"], height=320, key="monthly_result_display")
+        st.text_area(
+            "プレーンテキスト（コピーできます）",
+            st.session_state["monthly_result_text"],
+            height=320,
+            key="monthly_result_display",
+        )
         st.download_button(
             "テキストファイルで保存",
             st.session_state["monthly_result_text"].encode("utf-8-sig"),
@@ -392,4 +468,3 @@ if "monthly_result_text" in st.session_state:
         )
     else:
         st.warning("対象となるイベントが見つかりませんでした。取得した表の構造や文字コードを確認してください。")
-
